@@ -161,6 +161,7 @@ class Qwen4ExpPreparedInputAdapter:
         self._rope_buffers: dict[tuple[int, tuple[int, ...], torch.dtype, torch.device], torch.Tensor] = {}
         self._graph_query_offsets: dict[tuple[torch.device, int, int], torch.Tensor] = {}
         self._metadata_buffers: dict[tuple[object, ...], torch.Tensor] = {}
+        self._small_gbsa_geometry: dict[tuple[int, int, int, torch.device], torch.Tensor] = {}
         self.register_layers(layers)
 
     def register_layers(self, layers: Iterable[torch.nn.Module], *, is_draft: bool = False) -> None:
@@ -621,11 +622,19 @@ class Qwen4ExpPreparedInputAdapter:
         # GBSA handles the incomplete group implicitly, outside the indexer's top-k budget.
         counts = visible.floor_divide(GBSA_COMPRESS_RATIO).clamp_max(max_groups)
         sparse_count = counts.unsqueeze(0).expand(num_kv_heads, -1).contiguous()
-        sparse_idx = torch.zeros(
-            (num_kv_heads, rows, max_groups),
-            dtype=torch.int32,
-            device=positions.device,
-        )
+        # Metadata consumes only the geometry of sparse_idx here; LI supplies
+        # the selected indices later. The placeholder is therefore immutable.
+        geometry_key = (num_kv_heads, rows, max_groups, positions.device)
+        sparse_idx = self._small_gbsa_geometry.get(geometry_key) if full_graph else None
+        if sparse_idx is None:
+            sparse_idx = torch.zeros(
+                (num_kv_heads, rows, max_groups),
+                dtype=torch.int32,
+                device=positions.device,
+            )
+            # Limit persistent storage to the small decode signatures.
+            if full_graph and rows <= 64 and max_groups <= 512 and num_kv_heads <= 4:
+                self._small_gbsa_geometry[geometry_key] = sparse_idx
         if cu_q is None:
             cu_q = torch.arange(rows + 1, dtype=torch.int64, device=positions.device)
             kv_lengths = visible
